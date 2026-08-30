@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мастер подземелий</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #14110e; color: #e8e0d2;
+    font: 16px/1.6 Georgia, "Times New Roman", serif;
+    display: flex; justify-content: center;
+  }
+  #app { width: 100%; max-width: 780px; padding: 20px; display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
+  header h1 { font-size: 18px; margin: 0; color: #d9a441; flex: 1; }
+  input, button {
+    font-family: inherit; font-size: 14px; background: #221d17; color: #e8e0d2;
+    border: 1px solid #3a3128; border-radius: 6px; padding: 8px 10px;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: #d9a441; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status {
+    font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; color: #b8ac97;
+    background: #1b1712; border: 1px solid #2c251d; border-radius: 6px;
+    padding: 8px 10px; margin-bottom: 10px; white-space: pre-wrap;
+  }
+  #log { flex: 1; overflow-y: auto; padding-right: 6px; }
+  .turn { margin: 0 0 18px; }
+  .player { color: #7fae7f; font-style: italic; margin-bottom: 4px; }
+  .player::before { content: "» "; }
+  .dm { color: #e8e0d2; }
+  .sys { color: #8a7f6d; font-size: 13px; font-style: italic; }
+  form { display: flex; gap: 8px; margin-top: 10px; }
+  form input { flex: 1; }
+  #saves { border: 1px solid #2c251d; border-radius: 6px; padding: 8px; margin-top: 10px; display: none; }
+  #saves.open { display: block; }
+  .save { display: flex; gap: 8px; align-items: center; font-size: 12.5px; padding: 4px 0; border-bottom: 1px solid #241e18; }
+  .save span { flex: 1; font-family: ui-monospace, monospace; color: #b8ac97; }
+  .confirm { background: #2a1f16; border: 1px solid #d9a441; border-radius: 6px; padding: 10px; margin-top: 10px; }
+  .confirm .buttons { margin-top: 8px; display: flex; gap: 8px; }
+  .cursor::after { content: "▌"; color: #d9a441; animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>Мастер подземелий</h1>
+    <label style="font-size:12px;color:#8a7f6d">партия:</label>
+    <input id="party" value="web-party" size="10">
+    <button id="savesBtn" type="button">Сейвы</button>
+  </header>
+
+  <div id="status">Начни с любого действия — мир создастся автоматически.</div>
+  <div id="saves"></div>
+  <div id="log"></div>
+  <div id="confirmSlot"></div>
+
+  <form id="form">
+    <input id="input" placeholder="Что ты делаешь? (напр. осматриваюсь вокруг)" autocomplete="off" autofocus>
+    <button id="send" type="submit">Действие</button>
+  </form>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const log = $("#log"), statusEl = $("#status"), form = $("#form"), input = $("#input"), sendBtn = $("#send");
+const party = () => encodeURIComponent($("#party").value.trim() || "web-party");
+
+function addPlayer(text) {
+  const t = document.createElement("div"); t.className = "turn";
+  const p = document.createElement("div"); p.className = "player"; p.textContent = text;
+  t.appendChild(p); log.appendChild(t); log.scrollTop = log.scrollHeight;
+  return t;
+}
+function addDM(turnEl) {
+  const d = document.createElement("div"); d.className = "dm cursor";
+  turnEl.appendChild(d); return d;
+}
+function sysLine(text) {
+  const s = document.createElement("div"); s.className = "turn sys"; s.textContent = text;
+  log.appendChild(s); log.scrollTop = log.scrollHeight;
+}
+function setStatus(s) {
+  if (!s || s.location == null) return;
+  statusEl.textContent =
+    `Локация: ${s.location}   HP: ${s.hp}/${s.max_hp ?? "?"}   Инвентарь: ${(s.inventory || []).join(", ") || "пусто"}`;
+}
+function busy(b) { input.disabled = b; sendBtn.disabled = b; if (!b) input.focus(); }
+
+async function readStream(resp, dmEl) {
+  if (!resp.ok) {
+    dmEl.classList.remove("cursor"); dmEl.className = "sys";
+    dmEl.textContent = `[HTTP ${resp.status}] ` + (await resp.text()).slice(0, 300);
+    return;
+  }
+  const reader = resp.body.getReader(), dec = new TextDecoder();
+  let buf = "", gotText = false;
+  dmEl.textContent = "Мастер думает…";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const raw = buf.slice(0, i); buf = buf.slice(i + 2);
+      if (!raw.startsWith("data:")) continue;
+      const data = JSON.parse(raw.slice(5).trim());
+      if (data.type === "start") {
+        dmEl.textContent = "Мастер думает…";
+      } else if (data.type === "phase") {
+        if (!gotText) { dmEl.className = "sys"; dmEl.textContent = data.name; }
+      } else if (data.type === "narration" || data.type === "npc") {
+        if (!gotText) { dmEl.className = "dm cursor"; dmEl.textContent = ""; gotText = true; }
+        dmEl.textContent += data.delta; log.scrollTop = log.scrollHeight;
+      } else if (data.type === "interrupt") {
+        dmEl.classList.remove("cursor"); dmEl.textContent = "";
+        askConfirm(data.payload, dmEl);
+      } else if (data.type === "error") {
+        dmEl.classList.remove("cursor"); dmEl.className = "sys";
+        dmEl.textContent = "[ошибка: " + data.message + "]";
+      } else if (data.type === "done") {
+        if (!gotText) { dmEl.className = "sys"; dmEl.textContent = "(модель вернула пустой ответ)"; }
+        dmEl.classList.remove("cursor"); setStatus(data);
+      }
+    }
+  }
+  dmEl.classList.remove("cursor");
+}
+
+function askConfirm(payload, dmEl) {
+  const box = document.createElement("div"); box.className = "confirm";
+  box.innerHTML = `<div>${payload.prompt || "Подтвердить рискованное действие?"}</div>`;
+  const btns = document.createElement("div"); btns.className = "buttons";
+  const yes = document.createElement("button"); yes.textContent = "Да";
+  const no = document.createElement("button"); no.textContent = "Нет";
+  btns.append(yes, no); box.appendChild(btns); $("#confirmSlot").appendChild(box);
+  const answer = async (decision) => {
+    box.remove();
+    const resp = await fetch(`/game/${party()}/resume`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision }),
+    });
+    const j = await resp.json();
+    if (j.interrupt) { askConfirm(j.interrupt, dmEl); return; }
+    dmEl.textContent = j.narration || "";
+    setStatus(j);
+    busy(false);
+  };
+  yes.onclick = () => answer("да");
+  no.onclick = () => answer("нет");
+}
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = input.value.trim(); if (!text) return;
+  input.value = ""; busy(true);
+  const turn = addPlayer(text);
+  const dm = addDM(turn);
+  try {
+    const resp = await fetch(`/game/${party()}/action/stream`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    await readStream(resp, dm);
+  } catch (err) {
+    dm.classList.remove("cursor"); dm.className = "sys"; dm.textContent = "[ошибка: " + err + "]";
+  } finally {
+    if (!$("#confirmSlot").children.length) busy(false);
+  }
+});
+
+$("#savesBtn").addEventListener("click", async () => {
+  const panel = $("#saves");
+  if (panel.classList.contains("open")) { panel.classList.remove("open"); return; }
+  const resp = await fetch(`/game/${party()}/saves`);
+  const { saves } = await resp.json();
+  panel.innerHTML = saves.length ? "" : "<div class='sys'>сейвов пока нет</div>";
+  for (const s of saves) {
+    const row = document.createElement("div"); row.className = "save";
+    const info = document.createElement("span");
+    info.textContent = `ход ${s.turns} · ${s.location} · HP${s.hp} · ${s.last || ""}`.slice(0, 90);
+    const btn = document.createElement("button"); btn.textContent = "Загрузить";
+    btn.onclick = async () => {
+      const r = await fetch(`/game/${party()}/load`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ checkpoint_id: s.checkpoint_id }),
+      });
+      const j = await r.json();
+      if (j.loaded) { setStatus(j.loaded); sysLine(`[загружен сейв: ${j.loaded.location}, ход ${j.loaded.turns}]`); }
+      panel.classList.remove("open");
+    };
+    row.append(info, btn); panel.appendChild(row);
+  }
+  panel.classList.add("open");
+});
+</script>
+</body>
+</html>
